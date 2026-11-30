@@ -3,6 +3,8 @@
 #   - STAGE=S1       : 任务一 — 纯方案一 (yinyang_rot3) + Smooth L1 基准对照
 #   - STAGE=M1       : 消融   — 方案一 + M1 (DA-V2 GEV引导 + L_init后验校准 + d_0初值)
 #   - STAGE=M12      : 消融   — 方案一 + M1 + M2 (语义/几何双通路解耦 + 单调有界门控)
+#   - STAGE=M12_V2   : 升级   — 路线A2(双窗Yang+边缘延拓+ViT无效Token丢弃) + M1-v2(显式9ch掩码+软d_0+训练扰动+L_init=0.5) + M2 + Smooth L1
+#   - STAGE=M12_V2_L3: 升级+L3— M12_V2 + Loss 3 (3D法向 + 边缘加权)
 #   - STAGE=V2_FULL  : 任务二 — 方案一 + 新方案二完整版 (M1 + M2 + M3) + Smooth L1
 #   - STAGE=V2_LOSS3 : 可选   — 新方案二完整版 + Loss 3 (3D法向 + 边缘加权)
 #
@@ -62,6 +64,29 @@ case "$STAGE" in
     DEFAULT_NAME="omnids_yinyang_v4_dav2_s1_m12_smoothl1_20261125"
     STAGE_ARGS=("${BASE_V2_ARGS[@]}" "${M1_ARGS[@]}" "${M2_ARGS[@]}")
     ;;
+  M12_V2)
+    DEFAULT_NAME="omnids_yinyang_v4_dav2_a2_m12v2_smoothl1_20261128"
+    STAGE_ARGS=(
+      "${BASE_V2_ARGS[@]}"
+      --dav2_input_mode yinyang_a2
+      --dav2_gev_guide --gev_explicit_mask
+      --gev_init_disp --gev_soft_init --gev_init_perturb_prob 0.15
+      --gev_init_loss_weight "${GEV_INIT_WEIGHT_V2:-0.5}"
+      "${M2_ARGS[@]}"
+    )
+    ;;
+  M12_V2_L3)
+    DEFAULT_NAME="omnids_yinyang_v4_dav2_a2_m12v2_loss3_20261128"
+    STAGE_ARGS=(
+      "${BASE_V2_ARGS[@]}"
+      --dav2_input_mode yinyang_a2
+      --dav2_gev_guide --gev_explicit_mask
+      --gev_init_disp --gev_soft_init --gev_init_perturb_prob 0.15
+      --gev_init_loss_weight "${GEV_INIT_WEIGHT_V2:-0.5}"
+      "${M2_ARGS[@]}"
+      --fisheye_normal_weight 0.5 --fisheye_edge_alpha 1.0 --fisheye_normal_last_iters 4
+    )
+    ;;
   V2_FULL)
     DEFAULT_NAME="omnids_yinyang_v4_dav2_s1_m123_smoothl1_20261125"
     STAGE_ARGS=("${BASE_V2_ARGS[@]}" "${M1_ARGS[@]}" "${M2_ARGS[@]}" "${M3_ARGS[@]}")
@@ -74,7 +99,7 @@ case "$STAGE" in
     )
     ;;
   *)
-    echo "Unknown STAGE='$STAGE' (expected S1, M1, M12, V2_FULL, or V2_LOSS3)" >&2
+    echo "Unknown STAGE='$STAGE' (expected S1, M1, M12, M12_V2, M12_V2_L3, V2_FULL, or V2_LOSS3)" >&2
     exit 1
     ;;
 esac

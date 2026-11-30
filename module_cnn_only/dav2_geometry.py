@@ -26,7 +26,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-DAV2_INPUT_MODES = ('raw_fisheye', 'yinyang_rot3')
+DAV2_INPUT_MODES = ('raw_fisheye', 'yinyang_rot3', 'yinyang_a2')
 
 
 def add_official_source(model_repo):
@@ -252,6 +252,7 @@ class DAV2GeometryContext(nn.Module):
         self.register_buffer('_imagenet_mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer('_imagenet_std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
         self.last_shapes = {}
+        self._a2_mask_cache = {}
 
     def train(self, mode=True):
         super().train(mode)
@@ -288,11 +289,78 @@ class DAV2GeometryContext(nn.Module):
         self.last_shapes['geometry_context'] = list(geometry.shape)
         return geometry
 
+    def _get_a2_mask_assets(self, valid_rot):
+        """Cache static nearest-valid-pixel fill indices and patch validity mask per chart geometry."""
+        hv, wv = int(valid_rot.shape[-2]), int(valid_rot.shape[-1])
+        vsum = int(valid_rot[0, 0].sum().item())
+        key = (hv, wv, vsum, str(valid_rot.device))
+        cached = self._a2_mask_cache.get(key)
+        if cached is not None:
+            return cached
+        from scipy.ndimage import distance_transform_edt
+        v_np = valid_rot[0, 0].detach().cpu().numpy().astype(bool)
+        if v_np.any() and not v_np.all():
+            _, indices = distance_transform_edt(~v_np, return_indices=True)
+            flat = (indices[0] * wv + indices[1]).astype(np.int64)
+            fill_idx = torch.from_numpy(flat).to(valid_rot.device)
+        else:
+            fill_idx = None
+        p_frac = F.avg_pool2d(valid_rot[:1].float(), kernel_size=14, stride=14)[0, 0]
+        p_valid = p_frac > 0.0
+        cached = (fill_idx, p_valid)
+        self._a2_mask_cache[key] = cached
+        return cached
+
+    def extract_features_masked(self, rgb, valid_patch_hw=None):
+        """Route A2: Frozen ViT-B with pure-invalid token dropping before Transformer blocks."""
+        if rgb.ndim != 4 or rgb.shape[1] != 3 or rgb.shape[-2] % 14 or rgb.shape[-1] % 14:
+            raise ValueError('dav2_rgb must be official-preprocessed [B,3,Hv,Wv], with Hv/Wv divisible by 14')
+        B, _, hv, wv = rgb.shape
+        hp, wp = hv // 14, wv // 14
+        use_drop = (valid_patch_hw is not None) and bool(valid_patch_hw.any()) and (not bool(valid_patch_hw.all()))
+        if not use_drop:
+            feat = self.extract_features(rgb)
+            if valid_patch_hw is not None:
+                feat = feat * valid_patch_hw[None, None].to(feat.dtype)
+            return feat
+
+        with torch.no_grad(), torch.autocast(device_type=rgb.device.type, enabled=False):
+            x = self.backbone.prepare_tokens_with_masks(rgb.float())  # [B, prefix + Hp*Wp, 768]
+            prefix = 1 + int(getattr(self.backbone, 'num_register_tokens', 0))
+            valid_idx = torch.nonzero(valid_patch_hw.reshape(-1), as_tuple=False).squeeze(1)
+            keep = torch.cat([torch.arange(prefix, device=x.device), prefix + valid_idx], dim=0)
+            xp = x[:, keep, :]
+            blocks_to_take = (2, 5, 8, 11)
+            maps = []
+            for i, blk in enumerate(self.backbone.blocks):
+                xp = blk(xp)
+                if i in blocks_to_take:
+                    out = self.backbone.norm(xp)
+                    patch_valid = out[:, prefix:]  # [B, N_val, 768]
+                    full = torch.zeros(B, hp * wp, patch_valid.shape[-1], device=x.device, dtype=out.dtype)
+                    full[:, valid_idx, :] = patch_valid
+                    maps.append(full.transpose(1, 2).reshape(B, 768, hp, wp))
+
+        projected = [proj(feat) for proj, feat in zip(self.projections, maps)]
+        patch_feature = self.fuse(torch.cat(projected, dim=1))  # [B, 32, Hp, Wp]
+        patch_feature = patch_feature * valid_patch_hw[None, None].to(patch_feature.dtype)
+        self.last_shapes = dict(rgb=list(rgb.shape), patch_maps=[list(m.shape) for m in maps],
+                                projected=[list(p.shape) for p in projected],
+                                patch_fused=list(patch_feature.shape),
+                                valid_tokens=int(valid_idx.numel()), total_tokens=int(hp * wp))
+        return patch_feature
+
     def extract_chart_geometry(self, raw_rgb_01, left_grid, image_size, cnn_size, left_valid,
-                               chart_input_size=336, rot90_k=0):
-        """Scheme I: Unwarp raw left RGB to a Yin/Yang chart, optionally rotate
+                               chart_input_size=336, rot90_k=0, clean_a2=False):
+        """Scheme I / Route A2: Unwarp raw left RGB to a Yin/Yang chart, optionally rotate
         for gravity alignment (Yang rot90_k=3), run frozen ViT-B + shared adapter,
         rotate back, and align to native chart resolution (H_c, W_c).
+
+        When clean_a2=True (Route A2):
+          1. Nearest-valid-pixel fill before ImageNet normalization (eliminates -2.1 black cliffs).
+          2. Near-square 2-window overlap split for elongated Yang charts (Hv > 1.75 * Wv).
+          3. Pure-invalid token dropping inside frozen ViT-B self-attention.
+          4. Valid-normalized bilinear upsampling back to native chart resolution.
         """
         if raw_rgb_01.ndim != 4 or raw_rgb_01.shape[1] != 3:
             raise ValueError('Scheme I expects raw left RGB tensor [B,3,H,W] in [0,1]')
@@ -304,20 +372,80 @@ class DAV2GeometryContext(nn.Module):
         else:
             sample_hw = chart_vit_size(h_c, w_c, chart_input_size)
 
-        chart_rgb, _ = unwarp_chart_rgb(raw_rgb_01, left_grid, left_valid, image_size, cnn_size, sample_hw)
+        chart_rgb, valid_up = unwarp_chart_rgb(raw_rgb_01, left_grid, left_valid, image_size, cnn_size, sample_hw)
+        if not clean_a2:
+            chart_norm = (chart_rgb - self._imagenet_mean) / self._imagenet_std
+            if rot_k != 0:
+                chart_norm = torch.rot90(chart_norm, k=rot_k, dims=(-2, -1)).contiguous()
+            patch_feature = self.extract_features(chart_norm)
+            if rot_k != 0:
+                patch_feature = torch.rot90(patch_feature, k=(4 - rot_k) % 4, dims=(-2, -1)).contiguous()
+            aligned = F.interpolate(patch_feature, size=(h_c, w_c), mode='bilinear', align_corners=False)
+            aligned = torch.where(left_valid, aligned, 0.)
+            geometry = torch.where(left_valid, self.refine(aligned), 0.)
+            self.last_shapes['geometry_context'] = list(geometry.shape)
+            self.last_shapes['rot90_k'] = rot_k
+            return geometry
+
+        # Route A2: rotate first so static mask assets match ViT input orientation.
+        if rot_k != 0:
+            chart_rgb = torch.rot90(chart_rgb, k=rot_k, dims=(-2, -1)).contiguous()
+            valid_rot = torch.rot90(valid_up, k=rot_k, dims=(-2, -1)).contiguous()
+        else:
+            valid_rot = valid_up
+
+        fill_idx, p_valid = self._get_a2_mask_assets(valid_rot)
+        if fill_idx is not None:
+            B_, C_, Hv, Wv = chart_rgb.shape
+            chart_rgb = chart_rgb.reshape(B_, C_, Hv * Wv)[:, :, fill_idx].reshape(B_, C_, Hv, Wv)
+        else:
+            B_, _, Hv, Wv = chart_rgb.shape
+
         chart_norm = (chart_rgb - self._imagenet_mean) / self._imagenet_std
-        if rot_k != 0:
-            chart_norm = torch.rot90(chart_norm, k=rot_k, dims=(-2, -1)).contiguous()
+        Hp, Wp = Hv // 14, Wv // 14
 
-        patch_feature = self.extract_features(chart_norm)
-        if rot_k != 0:
-            patch_feature = torch.rot90(patch_feature, k=(4 - rot_k) % 4, dims=(-2, -1)).contiguous()
+        if Hv > int(1.75 * Wv):
+            # Split elongated vertical chart (e.g. Yang 868x336) into 2 overlapping near-square windows.
+            win_tok = min(Hp, max(1, int(round(Wv * 1.42 / 14.0))))
+            win_h = win_tok * 14
+            s0, e0 = 0, win_h
+            s1, e1 = Hv - win_h, Hv
+            ov_tok = (e0 - s1) // 14
+            f0 = self.extract_features_masked(chart_norm[:, :, s0:e0], p_valid[s0 // 14:e0 // 14])
+            f1 = self.extract_features_masked(chart_norm[:, :, s1:e1], p_valid[s1 // 14:e1 // 14])
+            w0 = torch.ones(1, 1, win_tok, 1, device=f0.device, dtype=f0.dtype)
+            w1 = torch.ones(1, 1, win_tok, 1, device=f0.device, dtype=f0.dtype)
+            if ov_tok > 0:
+                ramp = torch.linspace(1.0, 0.0, ov_tok, device=f0.device, dtype=f0.dtype).view(1, 1, -1, 1)
+                w0[:, :, -ov_tok:] = ramp
+                w1[:, :, :ov_tok] = 1.0 - ramp
+            p0_top, p0_bot = s0 // 14, Hp - e0 // 14
+            p1_top, p1_bot = s1 // 14, Hp - e1 // 14
+            num_f = F.pad(f0 * w0, (0, 0, p0_top, p0_bot)) + F.pad(f1 * w1, (0, 0, p1_top, p1_bot))
+            den_w = (F.pad(w0, (0, 0, p0_top, p0_bot)) + F.pad(w1, (0, 0, p1_top, p1_bot))).clamp_min(1e-3)
+            patch_feature = num_f / den_w
+        else:
+            patch_feature = self.extract_features_masked(chart_norm, p_valid)
 
-        aligned = F.interpolate(patch_feature, size=(h_c, w_c), mode='bilinear', align_corners=False)
+        p_valid_4d = p_valid[None, None].float()
+        if rot_k != 0:
+            rk_inv = (4 - rot_k) % 4
+            patch_feature = torch.rot90(patch_feature, k=rk_inv, dims=(-2, -1)).contiguous()
+            p_valid_4d = torch.rot90(p_valid_4d, k=rk_inv, dims=(-2, -1)).contiguous()
+
+        # Valid-normalized bilinear upsampling in FP32 with safe denominator (1.0 where invalid -> zero FP16 NaN).
+        with torch.autocast(device_type=patch_feature.device.type, enabled=False):
+            pf_f = patch_feature.float()
+            num = F.interpolate(pf_f * p_valid_4d, size=(h_c, w_c), mode='bilinear', align_corners=False)
+            den_raw = F.interpolate(p_valid_4d, size=(h_c, w_c), mode='bilinear', align_corners=False)
+            has_sup = den_raw > 1e-3
+            safe_den = torch.where(has_sup, den_raw, torch.ones_like(den_raw))
+            aligned = torch.where(has_sup, num / safe_den, torch.zeros_like(num)).to(patch_feature.dtype)
         aligned = torch.where(left_valid, aligned, 0.)
         geometry = torch.where(left_valid, self.refine(aligned), 0.)
         self.last_shapes['geometry_context'] = list(geometry.shape)
         self.last_shapes['rot90_k'] = rot_k
+        self.last_shapes['clean_a2'] = True
         return geometry
 
     def forward(self, rgb, left_grid, image_size, cnn_size, left_valid, patch_feature=None):

@@ -197,14 +197,16 @@ class GEVModule(nn.Module):
     """
     def __init__(self, in_channels=32, num_groups=8,
                  reg_channels=(16, 32, 48), num_pyramid_levels=2,
-                 use_spatial_downsample=True, use_group_variance=False):
+                 use_spatial_downsample=True, use_group_variance=False,
+                 use_explicit_mask=False):
         super().__init__()
         self.num_groups = num_groups
         self.num_pyramid_levels = num_pyramid_levels
         self.use_spatial_downsample = use_spatial_downsample
 
         self.use_group_variance = use_group_variance
-        hg_in = num_groups * (2 if use_group_variance else 1)
+        self.use_explicit_mask = bool(use_explicit_mask)
+        hg_in = num_groups * (2 if use_group_variance else 1) + (1 if self.use_explicit_mask else 0)
         reg_channels = tuple(reg_channels)
         self.regularization = RegularizationNet3D(hg_in, channels=reg_channels)
 
@@ -267,9 +269,21 @@ class GEVModule(nn.Module):
             # Stereo: invalid 3D candidates carry neither GWC nor variance evidence.
             vol = torch.where(valid_mask, vol, 0.0)
 
+        vm = None
+        if self.use_explicit_mask:
+            vm = torch.ones_like(vol[:, :1]) if valid_mask is None else valid_mask.to(vol.dtype)
+
         # 4. Optional spatial downsample （H、W下采样2倍）
         if self.use_spatial_downsample:
             vol = F.avg_pool3d(vol, kernel_size=(1, 2, 2), stride=(1, 2, 2))
+            if vm is not None:
+                vm = F.avg_pool3d(vm, kernel_size=(1, 2, 2), stride=(1, 2, 2))
+                # Normalize pooled GWC by valid support fraction with FP16-safe denominator (1.0 where vm==0).
+                has_vm = vm > 0
+                safe_vm = torch.where(has_vm, vm, torch.ones_like(vm))
+                vol = torch.where(has_vm, vol / safe_vm, torch.zeros_like(vol))
+        if vm is not None:
+            vol = torch.cat([vol, vm], dim=1)
 
         # 5. Guide features from ref (averaged over depth)
         if self.use_spatial_downsample:

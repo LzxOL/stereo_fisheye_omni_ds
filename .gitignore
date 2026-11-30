@@ -1,9 +1,14 @@
 ## Python 관련 파일
 __pycache__/
+**/__pycache__/
 module/__pycache__/
 utils/__pycache__/
 *.pyc
 *.pyo
+
+## macOS
+.DS_Store
+._*
 
 ## wandb 관련 파일
 wandb/

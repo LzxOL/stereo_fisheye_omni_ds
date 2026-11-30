@@ -586,11 +586,14 @@ class OmniDS(nn.Module):
         opts.yinyang_output = 'native'
         opts.gradient_checkpointing = False
         opts.use_dav2_geometry = False
-        opts.dav2_input_mode = 'raw_fisheye'   # 'raw_fisheye' (legacy) or 'yinyang_rot3' (Scheme I)
-        opts.dav2_chart_input_size = 336       # short side (multiple of 14) for Scheme I Yin/Yang unwarped charts
+        opts.dav2_input_mode = 'raw_fisheye'   # 'raw_fisheye' (legacy), 'yinyang_rot3' (Scheme I), or 'yinyang_a2' (Route A2)
+        opts.dav2_chart_input_size = 336       # short side (multiple of 14) for Scheme I / Route A2 Yin/Yang charts
         opts.dav2_entropy_gate = False         # Scheme II v1 (legacy): 3-ch [H_1, H_z, H_4] gate
         opts.dav2_gev_guide = False            # M1: inject F_DA into 3D GEV excitation guide
+        opts.gev_explicit_mask = False         # M1-v2: concat candidate_valid as 9th input ch to 3D GEV UNet
         opts.gev_init_disp = False             # M1: initialize GRU depth from calibrated GEV soft-argmin d_0
+        opts.gev_soft_init = False             # M1-v2: H_1 + valid_ratio soft fallback toward valid-depth midpoint
+        opts.gev_init_perturb_prob = 0.0       # M1-v2: train-only spatially coherent block init perturbation prob
         opts.gev_init_loss_weight = 0.0        # M1: auxiliary L_init supervision weight for GEV posterior
         opts.dav2_decoupled_fusion = False     # M2: semantic/geometric decoupled fusion with monotonic bounded gate
         opts.gru_entropy_arbitration = False   # M3: iterative [H_1, P(d_t)] stereo-vs-context modulation in MotionEncoder
@@ -652,6 +655,7 @@ class OmniDS(nn.Module):
             num_pyramid_levels=getattr(self.opts, 'gev_num_pyramid_levels', 2),
             use_spatial_downsample=getattr(self.opts, 'gev_use_spatial_downsample', True),
             use_group_variance=self.opts.use_group_variance,
+            use_explicit_mask=self.opts.gev_explicit_mask,
         )
 
         # Update block; similarity_context is passed in for per-iteration lookup
@@ -694,8 +698,8 @@ class OmniDS(nn.Module):
             )
             if self.opts.dav2_input_mode not in DAV2_INPUT_MODES:
                 raise ValueError(f'Unknown dav2_input_mode: {self.opts.dav2_input_mode!r}; expected {DAV2_INPUT_MODES}')
-            if self.opts.dav2_input_mode == 'yinyang_rot3' and not self.opts.use_yinyang:
-                raise ValueError('dav2_input_mode=yinyang_rot3 requires use_yinyang=True')
+            if self.opts.dav2_input_mode in ('yinyang_rot3', 'yinyang_a2') and not self.opts.use_yinyang:
+                raise ValueError(f'dav2_input_mode={self.opts.dav2_input_mode} requires use_yinyang=True')
             self.dav2_geometry = DAV2GeometryContext(self.opts.dav2_model_repo, self.opts.dav2_checkpoint)
             if self.opts.dav2_decoupled_fusion:
                 self.geometry_fusion = DecoupledEntropyGeometryFusion(channels=self.opts.base_channel)
@@ -804,11 +808,12 @@ class OmniDS(nn.Module):
         return rho.masked_fill(~valid, 0.), radial.masked_fill(~valid, 0.)
 
     def _extract_dav2_branch(self, name, dav2_rgb, left_grid, image_size, cnn_size, left_valid, patch_feature=None):
-        if self.opts.dav2_input_mode == 'yinyang_rot3':
+        if self.opts.dav2_input_mode in ('yinyang_rot3', 'yinyang_a2'):
             rot_k = 3 if name == 'yang' else 0
             return self.dav2_geometry.extract_chart_geometry(
                 dav2_rgb, left_grid, image_size, cnn_size,
-                left_valid, chart_input_size=self.opts.dav2_chart_input_size, rot90_k=rot_k)
+                left_valid, chart_input_size=self.opts.dav2_chart_input_size, rot90_k=rot_k,
+                clean_a2=(self.opts.dav2_input_mode == 'yinyang_a2'))
         return self.dav2_geometry(
             dav2_rgb, left_grid, image_size, cnn_size,
             left_valid, patch_feature=patch_feature)
@@ -990,7 +995,44 @@ class OmniDS(nn.Module):
                 context = torch.relu(self.context_proj(cnn_context)).masked_fill(~left_valid, 0.)
                 net = torch.tanh(self.state_proj(cnn_context)).masked_fill(~left_valid, 0.)
                 if self.opts.gev_init_disp and d0 is not None:
-                    initial = d0.detach().clamp(0, self.opts.num_invdepth - 1).to(features[0].dtype).masked_fill(~pixels, 0.)
+                    initial = d0.detach().clamp(0, self.opts.num_invdepth - 1).to(features[0].dtype)
+                    if self.opts.gev_soft_init or (self.training and self.opts.gev_init_perturb_prob > 0):
+                        with torch.no_grad():
+                            vm_f = candidate_valid.float()  # [B, 1, D, H, W]
+                            vcnt = vm_f.sum(dim=2).clamp_min(1.0)  # [B, 1, H, W]
+                            d_ax = torch.arange(
+                                self.opts.num_invdepth, device=initial.device, dtype=torch.float32
+                            ).view(1, 1, -1, 1, 1)
+                            d_safe = ((d_ax * vm_f).sum(dim=2) / vcnt).clamp(0.0, float(self.opts.num_invdepth - 1))
+                            if self.opts.gev_soft_init and h1 is not None:
+                                valid_ratio = (vm_f.sum(dim=2) / float(self.opts.num_invdepth)).clamp(0.0, 1.0)
+                                lam_ent = torch.sigmoid(12.0 * (h1.detach().float() - 0.42))
+                                lam_trunc = ((0.75 - valid_ratio) / 0.50).clamp(0.0, 0.70)
+                                lam = torch.maximum(lam_ent, lam_trunc).clamp(0.0, 0.90)
+                                initial = ((1.0 - lam) * initial.float() + lam * d_safe).to(features[0].dtype)
+                            if self.training and self.opts.gev_init_perturb_prob > 0:
+                                # Spatially coherent ~8x8 block perturbation so ConvGRU retains
+                                # long-range escape via the existing 4-level SimilarityContext (+-32).
+                                B_, _, H_, W_ = initial.shape
+                                bh, bw = max(1, (H_ + 7) // 8), max(1, (W_ + 7) // 8)
+                                blk_mask = F.interpolate(
+                                    (torch.rand((B_, 1, bh, bw), device=initial.device) < self.opts.gev_init_perturb_prob).float(),
+                                    size=(H_, W_), mode='nearest'
+                                ) > 0.5
+                                if blk_mask.any():
+                                    is_reset = F.interpolate(
+                                        (torch.rand((B_, 1, bh, bw), device=initial.device) < 0.5).float(),
+                                        size=(H_, W_), mode='nearest'
+                                    ) > 0.5
+                                    sign = torch.where(
+                                        torch.rand((B_, 1, bh, bw), device=initial.device) < 0.5, -1.0, 1.0
+                                    )
+                                    mag = 6.0 + 18.0 * torch.rand((B_, 1, bh, bw), device=initial.device)
+                                    delta_blk = F.interpolate(sign * mag, size=(H_, W_), mode='nearest')
+                                    shifted = (initial.float() + delta_blk).clamp(0.0, float(self.opts.num_invdepth - 1))
+                                    perturbed = torch.where(is_reset, d_safe, shifted).to(features[0].dtype)
+                                    initial = torch.where(blk_mask, perturbed, initial)
+                    initial = initial.masked_fill(~pixels, 0.)
                 else:
                     initial = torch.full((imgs[0].shape[0], 1, *context.shape[-2:]), self.opts.num_invdepth / 2,
                                          device=context.device, dtype=features[0].dtype)

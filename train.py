@@ -62,18 +62,24 @@ parser.add_argument('--use_dav2_geometry', action='store_true', help='frozen DA-
 parser.add_argument('--dav2_model_repo', default='/cache/models/Depth-Anything-V2', help='official DA-V2 source checkout')
 parser.add_argument('--dav2_checkpoint', default='/cache/models/depth_anything_v2_vitb.pth', help='official DA-V2 Base weights')
 parser.add_argument('--dav2_input_size', type=int, default=518, help='official resize lower bound, rounded to multiples of 14')
-parser.add_argument('--dav2_input_mode', choices=('raw_fisheye', 'yinyang_rot3'), default='raw_fisheye',
-                    help='Scheme I: raw_fisheye (legacy 518 fisheye) or yinyang_rot3 (unwarped Yin + 90-deg CW gravity-aligned Yang)')
+parser.add_argument('--dav2_input_mode', choices=('raw_fisheye', 'yinyang_rot3', 'yinyang_a2'), default='raw_fisheye',
+                    help='Scheme I/Route A2: raw_fisheye (legacy 518), yinyang_rot3 (Scheme I), or yinyang_a2 (2-win Yang + nearest-fill + ViT token drop)')
 parser.add_argument('--dav2_chart_input_size', type=int, default=336,
                     help='Scheme I short-side resolution (multiple of 14) for unwarped Yin/Yang charts')
 parser.add_argument('--dav2_entropy_gate', action='store_true',
                     help='Scheme II v1 (legacy): gate DA-V2 context fusion by 3-ch [H_1, H_z, H_4]')
 parser.add_argument('--dav2_gev_guide', action='store_true',
                     help='Scheme II v2 (M1): inject F_DA into GEV 3D UNet excitation guide')
+parser.add_argument('--gev_explicit_mask', action='store_true',
+                    help='M1-v2: concatenate candidate_valid as explicit 9th channel into 3D GEV UNet')
 parser.add_argument('--gev_init_disp', action='store_true',
                     help='Scheme II v2 (M1): initialize GRU depth from calibrated GEV soft-argmin d_0')
+parser.add_argument('--gev_soft_init', action='store_true',
+                    help='M1-v2: entropy- & truncation-aware soft fallback of d_0 toward per-pixel valid depth midpoint')
+parser.add_argument('--gev_init_perturb_prob', type=float, default=0.0,
+                    help='M1-v2: train-only spatially coherent block init perturbation probability (e.g. 0.15)')
 parser.add_argument('--gev_init_loss_weight', type=float, default=0.0,
-                    help='Scheme II v2 (M1): auxiliary SmoothL1 loss weight calibrating GEV posterior d_0 (e.g. 0.3)')
+                    help='Scheme II v2 (M1): auxiliary SmoothL1 loss weight calibrating GEV posterior d_0 (e.g. 0.5)')
 parser.add_argument('--dav2_decoupled_fusion', action='store_true',
                     help='Scheme II v2 (M2): semantic/geometric decoupled fusion with monotonic bounded H_1 gate')
 parser.add_argument('--gru_entropy_arbitration', action='store_true',
@@ -252,8 +258,8 @@ elif (args.ref_cam or args.target_cam or args.max_train_steps is not None or arg
 if args.use_dav2_geometry:
     if not args.stereo or args.dav2_input_size < 14 or args.dav2_chart_input_size < 14:
         parser.error('--use_dav2_geometry requires --stereo and dav2_input_size/dav2_chart_input_size>=14')
-    if args.dav2_input_mode == 'yinyang_rot3' and not args.use_yinyang:
-        parser.error('--dav2_input_mode yinyang_rot3 requires --use_yinyang')
+    if args.dav2_input_mode in ('yinyang_rot3', 'yinyang_a2') and not args.use_yinyang:
+        parser.error(f'--dav2_input_mode {args.dav2_input_mode} requires --use_yinyang')
     if args.dav2_entropy_gate and args.dav2_decoupled_fusion:
         parser.error('Cannot combine legacy --dav2_entropy_gate with M2 --dav2_decoupled_fusion')
     from module_cnn_only.dav2_geometry import prepare_dav2_rgb, prepare_dav2_raw_tensor
@@ -262,6 +268,8 @@ elif (args.dav2_input_mode != 'raw_fisheye' or args.dav2_entropy_gate
     parser.error('DA-V2 mode/guide/fusion flags require --use_dav2_geometry')
 if args.gev_init_loss_weight < 0:
     parser.error('--gev_init_loss_weight must be >= 0')
+if not (0.0 <= args.gev_init_perturb_prob <= 1.0):
+    parser.error('--gev_init_perturb_prob must be in [0, 1]')
 if args.yinyang_entropy_overlap and (not args.use_yinyang or args.yinyang_overlap_mode != 'confidence_disagree'):
     parser.error('--yinyang_entropy_overlap requires --use_yinyang --yinyang_overlap_mode confidence_disagree')
 if args.gev_init_loss_weight > 0 and not args.use_yinyang:
@@ -333,7 +341,10 @@ if args.stereo:
     opts.net_opts.yinyang_disagree_gamma = args.yinyang_disagree_gamma
     opts.net_opts.yinyang_disagree_beta_max = args.yinyang_disagree_beta_max
     opts.net_opts.yinyang_entropy_overlap = args.yinyang_entropy_overlap
+    opts.net_opts.gev_explicit_mask = args.gev_explicit_mask
     opts.net_opts.gev_init_disp = args.gev_init_disp
+    opts.net_opts.gev_soft_init = args.gev_soft_init
+    opts.net_opts.gev_init_perturb_prob = args.gev_init_perturb_prob
     opts.net_opts.gev_init_loss_weight = args.gev_init_loss_weight
     opts.net_opts.gru_entropy_arbitration = args.gru_entropy_arbitration
     opts.net_opts.training_geometry = args.use_yinyang
@@ -490,10 +501,11 @@ def train(epoch_total, load_state):
                   args.fisheye_normal_last_iters, args.fisheye_edge_alpha, grad_accum))
     if args.use_dav2_geometry:
         LOG_INFO('DA-V2: frozen ViT-B blocks [2,5,8,11], input_mode=%s (chart_size=%d), '
-                 'legacy_ent_gate=%s | v2(M1: gev_guide=%s init_disp=%s init_loss=%.2f | '
-                 'M2: decoupled=%s | M3: gru_arb=%s ent_overlap=%s)' %
+                 'legacy_ent_gate=%s | v2(M1: gev_guide=%s explicit_mask=%s init_disp=%s soft_init=%s '
+                 'perturb=%.2f init_loss=%.2f | M2: decoupled=%s | M3: gru_arb=%s ent_overlap=%s)' %
                  (args.dav2_input_mode, args.dav2_chart_input_size, args.dav2_entropy_gate,
-                  args.dav2_gev_guide, args.gev_init_disp, args.gev_init_loss_weight,
+                  args.dav2_gev_guide, args.gev_explicit_mask, args.gev_init_disp, args.gev_soft_init,
+                  args.gev_init_perturb_prob, args.gev_init_loss_weight,
                   args.dav2_decoupled_fusion, args.gru_entropy_arbitration, args.yinyang_entropy_overlap))
     if opts.net_opts.fix_bn:
         net.module.freeze_bn()
@@ -621,7 +633,7 @@ def train(epoch_total, load_state):
     def stereo_forward(images, raw, training):
         # 复用同一入口；Scheme I(yinyang_rot3)传原始[0,1]左图到GPU解畸变，旧模式保留518鱼眼输入。
         if args.use_dav2_geometry:
-            if args.dav2_input_mode == 'yinyang_rot3':
+            if args.dav2_input_mode in ('yinyang_rot3', 'yinyang_a2'):
                 rgb = prepare_dav2_raw_tensor(raw).cuda()
             else:
                 rgb = prepare_dav2_rgb(raw, args.dav2_model_repo, args.dav2_input_size).cuda()
