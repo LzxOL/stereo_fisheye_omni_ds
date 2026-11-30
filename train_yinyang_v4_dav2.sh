@@ -98,8 +98,31 @@ case "$STAGE" in
       --fisheye_normal_weight 0.5 --fisheye_edge_alpha 1.0 --fisheye_normal_last_iters 4
     )
     ;;
+  V5_CLEAN_INIT)
+    DEFAULT_NAME="omnids_yinyang_v5_dav2_a2_cleaninit_smoothl1_20261201"
+    STAGE_ARGS=(
+      "${BASE_V2_ARGS[@]}"
+      --dav2_input_mode yinyang_a2
+      --dav2_gev_guide --gev_explicit_mask
+      --gev_init_disp --gev_clean_init --gev_init_perturb_prob 0.15
+      --gev_init_loss_weight "${GEV_INIT_WEIGHT_V2:-0.5}"
+      "${M2_ARGS[@]}"
+    )
+    ;;
+  V5_CLOSED_LOOP)
+    DEFAULT_NAME="omnids_yinyang_v5_dav2_a2_closedloop_smoothl1_20261201"
+    STAGE_ARGS=(
+      "${BASE_V2_ARGS[@]}"
+      --dav2_input_mode yinyang_a2
+      --dav2_gev_guide --gev_explicit_mask
+      --gev_init_disp --gev_clean_init --gev_init_perturb_prob 0.15
+      --gev_init_loss_weight "${GEV_INIT_WEIGHT_V2:-0.5}"
+      "${M2_ARGS[@]}"
+      --yinyang_bottleneck_couple --yinyang_closed_loop
+    )
+    ;;
   *)
-    echo "Unknown STAGE='$STAGE' (expected S1, M1, M12, M12_V2, M12_V2_L3, V2_FULL, or V2_LOSS3)" >&2
+    echo "Unknown STAGE='$STAGE' (expected S1, M1, M12, M12_V2, M12_V2_L3, V2_FULL, V2_LOSS3, V5_CLEAN_INIT, or V5_CLOSED_LOOP)" >&2
     exit 1
     ;;
 esac

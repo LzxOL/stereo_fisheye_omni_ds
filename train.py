@@ -76,6 +76,12 @@ parser.add_argument('--gev_init_disp', action='store_true',
                     help='Scheme II v2 (M1): initialize GRU depth from calibrated GEV soft-argmin d_0')
 parser.add_argument('--gev_soft_init', action='store_true',
                     help='M1-v2: entropy- & truncation-aware soft fallback of d_0 toward per-pixel valid depth midpoint')
+parser.add_argument('--gev_clean_init', action='store_true',
+                    help='V5: pure GEV d_0 init (disables gev_soft_init and d_safe reset)')
+parser.add_argument('--yinyang_bottleneck_couple', action='store_true',
+                    help='V5: 3D GEV 1/8-scale spherical bottleneck coupling between Yin and Yang')
+parser.add_argument('--yinyang_closed_loop', action='store_true',
+                    help='V5: Schwarz synchronized Yin-Yang loop + cross-chart proposal/state passing')
 parser.add_argument('--gev_init_perturb_prob', type=float, default=0.0,
                     help='M1-v2: train-only spatially coherent block init perturbation probability (e.g. 0.15)')
 parser.add_argument('--gev_init_loss_weight', type=float, default=0.0,
@@ -344,6 +350,9 @@ if args.stereo:
     opts.net_opts.gev_explicit_mask = args.gev_explicit_mask
     opts.net_opts.gev_init_disp = args.gev_init_disp
     opts.net_opts.gev_soft_init = args.gev_soft_init
+    opts.net_opts.gev_clean_init = args.gev_clean_init
+    opts.net_opts.yinyang_bottleneck_couple = args.yinyang_bottleneck_couple
+    opts.net_opts.yinyang_closed_loop = args.yinyang_closed_loop
     opts.net_opts.gev_init_perturb_prob = args.gev_init_perturb_prob
     opts.net_opts.gev_init_loss_weight = args.gev_init_loss_weight
     opts.net_opts.gru_entropy_arbitration = args.gru_entropy_arbitration

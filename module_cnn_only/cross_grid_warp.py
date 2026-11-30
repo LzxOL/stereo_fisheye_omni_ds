@@ -8,6 +8,7 @@
 """
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from experiments.local_spherical_grid.adaptive_local_grid_v1 import sample_patch
 
@@ -76,6 +77,63 @@ class BidirectionalCrossGridWarp(nn.Module):
             self.register_buffer(key, torch.as_tensor(coordinates, dtype=torch.float32).clone())
             self.register_buffer(mask_key, torch.as_tensor(overlap, dtype=torch.bool).clone() & padding)
             self.register_buffer(target + '_padding', padding)
+
+            # Precompute 1/8-scale (s2 bottleneck) bidirectional warp grids via valid-masked centroid pooling.
+            c_t = getattr(self, key).permute(2, 0, 1).unsqueeze(0)        # [1, 2, Ht, Wt]
+            m_t = getattr(self, mask_key).float()[None, None]             # [1, 1, Ht, Wt]
+            c_sum = F.avg_pool2d(c_t * m_t, kernel_size=8, stride=8)
+            m_sum = F.avg_pool2d(m_t, kernel_size=8, stride=8)
+            s2_mask = (m_sum > 0.25)[0, 0]                                # [Ht/8, Wt/8]
+            s2_coords = (c_sum / m_sum.clamp_min(1e-6))[0].permute(1, 2, 0)
+            s2_coords = torch.where(s2_mask[..., None], s2_coords, torch.full_like(s2_coords, 2.0))
+            self.register_buffer('s2_' + key, s2_coords.contiguous(), persistent=False)
+            self.register_buffer('s2_' + mask_key, s2_mask.contiguous(), persistent=False)
+
+    def warp_2d(self, yin_tensor, yang_tensor):
+        """Fast bidirectional 2D warp [B, C, H, W] between Yin and Yang native grids (<0.1ms).
+
+        Returns dict with keys 'yang_to_yin', 'yang_to_yin_valid', 'yin_to_yang', 'yin_to_yang_valid'.
+        """
+        b = yin_tensor.shape[0]
+        with torch.autocast(device_type=yin_tensor.device.type, enabled=False):
+            g_y2a = self.yang_to_yin[None].expand(b, -1, -1, -1)
+            m_y2a = self.yang_in_yin[None, None].expand(b, 1, -1, -1)
+            yin_to_yang = F.grid_sample(
+                yin_tensor.float(), g_y2a, mode='bilinear', padding_mode='zeros', align_corners=True
+            ).masked_fill(~m_y2a, 0.0)
+
+            g_a2y = self.yin_to_yang[None].expand(b, -1, -1, -1)
+            m_a2y = self.yin_in_yang[None, None].expand(b, 1, -1, -1)
+            yang_to_yin = F.grid_sample(
+                yang_tensor.float(), g_a2y, mode='bilinear', padding_mode='zeros', align_corners=True
+            ).masked_fill(~m_a2y, 0.0)
+        return dict(
+            yang_to_yin=yang_to_yin.to(yin_tensor.dtype), yang_to_yin_valid=m_a2y,
+            yin_to_yang=yin_to_yang.to(yang_tensor.dtype), yin_to_yang_valid=m_y2a,
+        )
+
+    def warp_3d_bottleneck(self, s2_yin, s2_yang):
+        """Bidirectional 3D warp at 1/8 spatial bottleneck [B, C, D, Hs, Ws] (<0.3ms)."""
+        b, c, d, hy, wy = s2_yin.shape
+        _, _, _, ha, wa = s2_yang.shape
+        with torch.autocast(device_type=s2_yin.device.type, enabled=False):
+            y_in = s2_yin.permute(0, 2, 1, 3, 4).reshape(b * d, c, hy, wy).float()
+            g_y2a = self.s2_yang_to_yin[None].expand(b * d, -1, -1, -1)
+            m_y2a = self.s2_yang_in_yin[None, None, None].expand(b, 1, d, -1, -1)
+            yin_to_yang = F.grid_sample(
+                y_in, g_y2a, mode='bilinear', padding_mode='zeros', align_corners=True
+            ).reshape(b, d, c, ha, wa).permute(0, 2, 1, 3, 4).masked_fill(~m_y2a, 0.0)
+
+            a_in = s2_yang.permute(0, 2, 1, 3, 4).reshape(b * d, c, ha, wa).float()
+            g_a2y = self.s2_yin_to_yang[None].expand(b * d, -1, -1, -1)
+            m_a2y = self.s2_yin_in_yang[None, None, None].expand(b, 1, d, -1, -1)
+            yang_to_yin = F.grid_sample(
+                a_in, g_a2y, mode='bilinear', padding_mode='zeros', align_corners=True
+            ).reshape(b, d, c, hy, wy).permute(0, 2, 1, 3, 4).masked_fill(~m_a2y, 0.0)
+        return dict(
+            yang_to_yin=yang_to_yin.to(s2_yin.dtype), yang_to_yin_valid=m_a2y,
+            yin_to_yang=yin_to_yang.to(s2_yang.dtype), yin_to_yang_valid=m_y2a,
+        )
 
     def forward(self, yin_cost, yang_cost, yin_stereo_valid, yang_stereo_valid):
         batch, groups, depth = yin_cost.shape[:3]

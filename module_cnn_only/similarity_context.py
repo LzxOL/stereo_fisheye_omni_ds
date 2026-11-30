@@ -140,15 +140,8 @@ class RegularizationNet3D(nn.Module):
         """Guided Cost Volume Excitation: cost_vol * sigmoid(guide_feat).unsqueeze(2)"""
         return cost_vol * torch.sigmoid(guide_feat).unsqueeze(2)
 
-    def forward(self, x, guide_features=None):
-        """
-        Args:
-            x: [B, in_ch, D, H, W]
-            guide_features: list of 3 tensors matching each encoder level's channels
-                and spatial resolution. If None, no excitation is applied.
-        Returns:
-            [B, 1, D, H, W]
-        """
+    def forward_encode(self, x, guide_features=None):
+        """Run encoder stages (stem -> down1 -> down2) returning (s0, s1, s2)."""
         s0 = self.stem(x)
         if guide_features is not None:
             s0 = self._excite(s0, guide_features[0])
@@ -160,11 +153,53 @@ class RegularizationNet3D(nn.Module):
         s2 = self.down2(s1)
         if guide_features is not None:
             s2 = self._excite(s2, guide_features[2])
+        return s0, s1, s2
 
+    def forward_decode(self, s0, s1, s2):
+        """Run decoder stages (up2 -> up1 -> out_conv)."""
         x = self.up2(s2, s1)
         x = self.up1(x, s0)
-
         return self.out_conv(x)
+
+    def forward(self, x, guide_features=None):
+        """
+        Args:
+            x: [B, in_ch, D, H, W]
+            guide_features: list of 3 tensors matching each encoder level's channels
+                and spatial resolution. If None, no excitation is applied.
+        Returns:
+            [B, 1, D, H, W]
+        """
+        s0, s1, s2 = self.forward_encode(x, guide_features)
+        return self.forward_decode(s0, s1, s2)
+
+
+class SphericalBottleneckCoupler(nn.Module):
+    """Lightweight 1/8-scale 3D bottleneck coupler between Yin and Yang GEV encoders.
+
+    Zero-initialized residual output guarantees exact identity cold-start.
+    """
+    def __init__(self, channels=48):
+        super().__init__()
+        self.gate_net = nn.Sequential(
+            nn.Conv3d(channels * 2 + 1, 16, 1),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(16, 1, 1),
+        )
+        self.delta_net = nn.Sequential(
+            nn.Conv3d(channels * 2 + 1, channels, 1, bias=False),
+            nn.GroupNorm(8, channels),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(channels, channels, 1),
+        )
+        nn.init.zeros_(self.delta_net[-1].weight)
+        nn.init.zeros_(self.delta_net[-1].bias)
+
+    def forward(self, s2_self, s2_cross, has_cross):
+        m = has_cross.to(s2_self.dtype)
+        inp = torch.cat([s2_self, s2_cross, m], dim=1)
+        gate = torch.sigmoid(self.gate_net(inp).float()).to(s2_self.dtype) * m
+        return s2_self + gate * self.delta_net(inp)
 
 
 def groupwise_correlation_volume(ref, tgt, num_groups=8):
@@ -259,53 +294,42 @@ class GEVModule(nn.Module):
         vol = vol.permute(0, 1, 4, 2, 3).contiguous()  # [B,G or 2G,D,H,W]
         self.build_from_cost_volume(vol, ref.mean(dim=-1), valid_mask)
 
-    def build_from_cost_volume(self, vol, ref_2d, valid_mask=None):
-        """融合代价[B,G,D,H,W]和CNN Guide[B,32,H,W]进入原GEV聚合。
-
-        不重新计算GWC；原Guided U-Net、1通道GEV、深度金字塔及参数键保持不变。
-        单网格build()与Yin/Yang前端共用这一实现，DA-V2不进入Guide。
-        """
+    def _prepare_vol_and_guides(self, vol, ref_2d, valid_mask=None):
+        """Shared pre-processing for 3D GEV UNet (masking, optional 2x downsample, 2D guides)."""
         if valid_mask is not None:
-            # Stereo: invalid 3D candidates carry neither GWC nor variance evidence.
             vol = torch.where(valid_mask, vol, 0.0)
 
         vm = None
         if self.use_explicit_mask:
             vm = torch.ones_like(vol[:, :1]) if valid_mask is None else valid_mask.to(vol.dtype)
 
-        # 4. Optional spatial downsample （H、W下采样2倍）
         if self.use_spatial_downsample:
             vol = F.avg_pool3d(vol, kernel_size=(1, 2, 2), stride=(1, 2, 2))
             if vm is not None:
                 vm = F.avg_pool3d(vm, kernel_size=(1, 2, 2), stride=(1, 2, 2))
-                # Normalize pooled GWC by valid support fraction with FP16-safe denominator (1.0 where vm==0).
                 has_vm = vm > 0
                 safe_vm = torch.where(has_vm, vm, torch.ones_like(vm))
                 vol = torch.where(has_vm, vol / safe_vm, torch.zeros_like(vol))
         if vm is not None:
             vol = torch.cat([vol, vm], dim=1)
 
-        # 5. Guide features from ref (averaged over depth)
         if self.use_spatial_downsample:
             ref_2d = F.avg_pool2d(ref_2d, kernel_size=2, stride=2)
 
         guide_features = []
-        # 生成多尺度的 引导特征
         for i, proj in enumerate(self.guide_projs):
             g = proj(ref_2d)
             if i > 0:
                 g = F.avg_pool2d(g, kernel_size=2 ** i, stride=2 ** i)
             guide_features.append(g)
+        return vol, guide_features
 
-        # 6. Regularization (3D UNet with guided excitation)
-        gev = self.regularization(vol, guide_features)  # [B, 1, Ds, H', W']
-
-        # 7. Optional spatial upsample
+    def _finalize_pyramid(self, gev, valid_mask=None):
+        """Optional 2x spatial upsample + 2-level depth-axis pyramid."""
         if self.use_spatial_downsample:
             gev = F.interpolate(gev, scale_factor=(1, 2, 2),
                                 mode='trilinear', align_corners=False)
 
-        # 8. Build depth-axis pyramid
         if valid_mask is not None:
             gev = torch.where(valid_mask, gev, 0.0)
         self._gev_pyramid = [gev]
@@ -317,6 +341,26 @@ class GEVModule(nn.Module):
             if self._valid_pyramid is not None:
                 support = F.max_pool3d(self._valid_pyramid[-1].float(), (2, 1, 1), (2, 1, 1)) > 0
                 self._valid_pyramid.append(support)
+
+    def encode_bottleneck(self, vol, ref_2d, valid_mask=None):
+        """Encode cost volume to 3D UNet bottleneck (s0, s1, s2)."""
+        vol_in, guide_features = self._prepare_vol_and_guides(vol, ref_2d, valid_mask)
+        return self.regularization.forward_encode(vol_in, guide_features)
+
+    def decode_bottleneck(self, s0, s1, s2, valid_mask=None):
+        """Decode 3D UNet bottleneck (s0, s1, s2) and populate depth pyramid."""
+        gev = self.regularization.forward_decode(s0, s1, s2)
+        self._finalize_pyramid(gev, valid_mask)
+
+    def build_from_cost_volume(self, vol, ref_2d, valid_mask=None):
+        """融合代价[B,G,D,H,W]和CNN Guide[B,32,H,W]进入原GEV聚合。
+
+        不重新计算GWC；原Guided U-Net、1通道GEV、深度金字塔及参数键保持不变。
+        单网格build()与Yin/Yang前端共用这一实现，DA-V2不进入Guide。
+        """
+        vol_in, guide_features = self._prepare_vol_and_guides(vol, ref_2d, valid_mask)
+        gev = self.regularization(vol_in, guide_features)
+        self._finalize_pyramid(gev, valid_mask)
 
     def lookup(self, current_depth_idx, radius=4):
         """
