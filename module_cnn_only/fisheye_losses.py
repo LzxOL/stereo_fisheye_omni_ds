@@ -39,7 +39,10 @@ class FisheyeGeometryLossPack(nn.Module):
                  edge_alpha=0.0,
                  edge_thresh=3.0,
                  smooth_thresh=1.0,
-                 normal_last_iters=4):
+                 normal_last_iters=4,
+                 rf_chord_weight=0.0,
+                 rf_chord_last_iters=4,
+                 rf_chord_strides=(1, 2, 4, 8, 16)):
         super().__init__()
         self.aniso_alpha = float(aniso_alpha)
         self.epi_weight = float(epi_weight)
@@ -48,6 +51,8 @@ class FisheyeGeometryLossPack(nn.Module):
         self.edge_thresh = float(edge_thresh)
         self.smooth_thresh = float(smooth_thresh)
         self.normal_last_iters = int(normal_last_iters)
+        self.rf_chord_weight = float(rf_chord_weight)
+        self.rf_chord_last_iters = int(rf_chord_last_iters)
 
         ref = grid_package.reference
         rays_hw3 = np.asarray(ref["rays_ref"], dtype=np.float64)  # [H, W, 3]
@@ -77,6 +82,47 @@ class FisheyeGeometryLossPack(nn.Module):
         self.register_buffer("rays_v", torch.from_numpy(rays_hw3.transpose(2, 0, 1).astype(np.float32))[None], persistent=False)
         self.register_buffer("rays_du", torch.from_numpy(du.transpose(2, 0, 1).astype(np.float32))[None], persistent=False)
         self.register_buffer("rays_dv", torch.from_numpy(dv.transpose(2, 0, 1).astype(np.float32))[None], persistent=False)
+
+        if self.rf_chord_weight > 0.0:
+            axis = torch.as_tensor(np.asarray(dataset.axis, dtype=np.float32))
+            self.register_buffer("invdepth_axis", axis, persistent=False)
+            rho0 = max(float(axis[min(2, len(axis) - 1)]), 1e-4)
+            chord_valid = torch.from_numpy(valid_geo)[None, None] & self.rays_v.isfinite().all(dim=1, keepdim=True)
+            self.register_buffer("chord_valid", chord_valid, persistent=False)
+            self.register_buffer("chord_rays", self.rays_v.masked_fill(~chord_valid, 0), persistent=False)
+            self.chord_pairs = []
+            pair_thetas = []
+            d1_thetas = []
+            # Precompute the angular floor and geodesic stride weight once for each pair geometry.
+            for stride in rf_chord_strides:
+                for dim in (2, 3):
+                    if stride >= self.rays_v.size(dim):
+                        continue
+                    first = [slice(None)] * 4
+                    second = first.copy()
+                    first[dim] = slice(None, -stride)
+                    second[dim] = slice(stride, None)
+                    i, j = tuple(first), tuple(second)
+                    valid_pair = self.chord_valid[i] & self.chord_valid[j]
+                    v_i, v_j = self.chord_rays[i], self.chord_rays[j]
+                    # atan2 is equivalent to acos(dot) on unit rays but is more
+                    # accurate for the small angle between adjacent pixels.
+                    cross = torch.linalg.vector_norm(torch.cross(v_i, v_j, dim=1), dim=1, keepdim=True)
+                    theta = torch.atan2(cross, (v_i * v_j).sum(dim=1, keepdim=True))
+                    floor = ((rho0 * theta).square() + 1e-12).sqrt()
+                    floor_key = f"chord_floor_{stride}_{dim}"
+                    self.register_buffer(floor_key, torch.where(valid_pair, floor, 1.0), persistent=False)
+                    if valid_pair.any():
+                        mean_t = float(theta[valid_pair].mean().item())
+                        if stride == 1:
+                            d1_thetas.append(mean_t)
+                    pair_thetas.append((stride, dim, i, j, valid_pair, theta, floor_key))
+            theta_1 = max(float(np.mean(d1_thetas)) if d1_thetas else 1e-3, 1e-6)
+            for stride, dim, i, j, valid_pair, theta, floor_key in pair_thetas:
+                weight_key = f"chord_geodw_{stride}_{dim}"
+                geod_w = torch.where(valid_pair, theta / theta_1, 0.0)
+                self.register_buffer(weight_key, geod_w, persistent=False)
+                self.chord_pairs.append((stride, i, j, floor_key, weight_key))
 
         # 3. Curved right-fisheye epipolar lookup table [H, W, D, 2] (in stride-2 feature px) + sensitivity [H, W, D]
         if self.epi_weight > 0.0:
@@ -115,7 +161,55 @@ class FisheyeGeometryLossPack(nn.Module):
 
     @property
     def active(self):
-        return (self.aniso_alpha > 0.0) or (self.epi_weight > 0.0) or (self.normal_weight > 0.0) or (self.edge_alpha > 0.0)
+        return any(w > 0.0 for w in (self.aniso_alpha, self.epi_weight, self.normal_weight,
+                                    self.edge_alpha, self.rf_chord_weight))
+
+    def _index_to_rho(self, k_hw):
+        """Interpolate continuous indices on the dataset's physical inverse-depth axis."""
+        last = self.invdepth_axis.numel() - 1
+        k = k_hw.float().clamp(0, last)
+        lo = k.floor().long().clamp(max=max(last - 1, 0))
+        hi = (lo + 1).clamp(max=last)
+        return self.invdepth_axis[lo] + (k - lo) * (self.invdepth_axis[hi] - self.invdepth_axis[lo])
+
+    def _unit_chord(self, rho, i, j, floor):
+        # Invalid pixels are zeroed before interpolation and have zero rays.
+        rays = self.chord_rays
+        chord = rho[i] * rays[j] - rho[j] * rays[i]
+        inv_norm = (chord.square().sum(dim=1, keepdim=True) + floor.square()).rsqrt()
+        return chord * inv_norm, floor * inv_norm
+
+    def _prepare_chords(self, gt, valid):
+        valid = valid & self.chord_valid
+        rho = self._index_to_rho(gt.masked_fill(~valid, 0))
+        levels = {}
+        for stride, i, j, floor_key, weight_key in self.chord_pairs:
+            floor = getattr(self, floor_key)
+            geod_w = getattr(self, weight_key)
+            unit, extra = self._unit_chord(rho, i, j, floor)
+            mask = valid[i] & valid[j]
+            levels.setdefault(stride, []).append((i, j, floor, geod_w, mask, unit, extra))
+        return valid, tuple(levels.values())
+
+    def _rf_chord_loss(self, pred, valid, levels):
+        rho = self._index_to_rho(pred.masked_fill(~valid, 0))
+        total = rho.new_zeros(())
+        n_scales = rho.new_zeros(())
+        for level in levels:
+            error = rho.new_zeros(())
+            count = torch.zeros((), device=rho.device, dtype=torch.int64)
+            for i, j, floor, geod_w, mask, unit_gt, extra_gt in level:
+                unit, extra = self._unit_chord(rho, i, j, floor)
+                # Geodesic-balanced Charbonnier chord-angle distance in augmented
+                # (chord, floor) space: balances d=1..16 gradients (~20% each)
+                # and keeps zero loss/gradient at GT.
+                sq = (unit - unit_gt).square().sum(dim=1, keepdim=True) + (extra - extra_gt).square()
+                dist = (torch.sqrt(sq + 1e-4) - 1e-2) * geod_w
+                error = error + dist.masked_fill(~mask, 0).sum()
+                count = count + mask.sum()
+            total = total + error / count.clamp_min(1)
+            n_scales = n_scales + (count > 0)
+        return total / n_scales.clamp_min(1)
 
     def _build_spatial_weight(self, valid, gt_jump=None):
         """Return per-pixel weight [B, 1, H, W] normalized to mean 1.0 over valid pixels."""
@@ -191,7 +285,8 @@ class FisheyeGeometryLossPack(nn.Module):
         n_unit = n / norm
         return n_unit, (norm[:, 0] > 1e-7)
 
-    def sequence_loss(self, preds, gt, valid, *, loss_gamma=0.9, include_normal=True, include_epi=True):
+    def sequence_loss(self, preds, gt, valid, *, loss_gamma=0.9, include_normal=True, include_epi=True,
+                      include_rf_chord=True):
         """Drop-in replacement for sequence_loss with calibrated dual-fisheye geometry terms."""
         n_preds = len(preds)
         assert n_preds >= 1
@@ -225,6 +320,13 @@ class FisheyeGeometryLossPack(nn.Module):
 
             total = gt_f.new_tensor(0.0)
             normal_start = max(0, n_preds - self.normal_last_iters)
+            chord_start = n_preds
+            if self.rf_chord_weight > 0.0 and include_rf_chord:
+                chord_start = max(0, n_preds - self.rf_chord_last_iters)
+                with torch.no_grad():
+                    chord_valid, chord_levels = self._prepare_chords(gt_f, vm)
+                from torch.utils.checkpoint import checkpoint
+
             for i, pred in enumerate(preds):
                 pred_f = pred.float()
                 i_weight = adjusted_gamma ** (n_preds - i - 1)
@@ -246,6 +348,13 @@ class FisheyeGeometryLossPack(nn.Module):
                     if nm.any():
                         cos_sim = (n_pred * n_gt).sum(dim=1).clamp(-1.0, 1.0)
                         step_loss = step_loss + self.normal_weight * (1.0 - cos_sim[nm]).mean()
+
+                if i >= chord_start:
+                    # Recompute chord intermediates in backward to limit the
+                    # memory retained for all scales and recurrent outputs.
+                    chord = checkpoint(self._rf_chord_loss, pred_f, chord_valid, chord_levels,
+                                       use_reentrant=False, preserve_rng_state=False)
+                    step_loss = step_loss + self.rf_chord_weight * chord
 
                 total = total + i_weight * step_loss
             return total

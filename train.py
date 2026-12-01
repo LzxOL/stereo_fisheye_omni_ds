@@ -128,6 +128,8 @@ parser.add_argument('--fisheye_epi_weight', type=float, default=0.0,
                     help='Exp-2: curved right-fisheye epipolar-arc reprojection loss weight (e.g. 0.5)')
 parser.add_argument('--fisheye_normal_weight', type=float, default=0.0,
                     help='Exp-3a: distortion-invariant 3D spherical surface normal cosine loss weight (e.g. 0.5)')
+parser.add_argument('--rf_chord_weight', type=float, default=0.0,
+                    help='Geodesic-balanced Charbonnier 3D chord loss on the last four fused predictions (0 disables)')
 parser.add_argument('--fisheye_edge_alpha', type=float, default=0.0,
                     help='Exp-3b: sharp GT depth-edge L1 upweighting strength (e.g. 1.0)')
 parser.add_argument('--fisheye_normal_last_iters', type=int, default=4,
@@ -274,6 +276,10 @@ elif (args.dav2_input_mode != 'raw_fisheye' or args.dav2_entropy_gate
     parser.error('DA-V2 mode/guide/fusion flags require --use_dav2_geometry')
 if args.gev_init_loss_weight < 0:
     parser.error('--gev_init_loss_weight must be >= 0')
+if not np.isfinite(args.rf_chord_weight) or args.rf_chord_weight < 0:
+    parser.error('--rf_chord_weight must be finite and nonnegative')
+if args.rf_chord_weight > 0 and not args.use_yinyang:
+    parser.error('--rf_chord_weight requires --use_yinyang')
 if not (0.0 <= args.gev_init_perturb_prob <= 1.0):
     parser.error('--gev_init_perturb_prob must be in [0, 1]')
 if args.yinyang_entropy_overlap and (not args.use_yinyang or args.yinyang_overlap_mode != 'confidence_disagree'):
@@ -495,7 +501,8 @@ def train(epoch_total, load_state):
     net = nn.DataParallel(model).cuda()
     fisheye_loss = None
     if args.use_yinyang and (args.fisheye_aniso_alpha > 0 or args.fisheye_epi_weight > 0
-                             or args.fisheye_normal_weight > 0 or args.fisheye_edge_alpha > 0):
+                             or args.fisheye_normal_weight > 0 or args.fisheye_edge_alpha > 0
+                             or args.rf_chord_weight > 0):
         from module_cnn_only.fisheye_losses import FisheyeGeometryLossPack
         fisheye_loss = FisheyeGeometryLossPack(
             data, package,
@@ -504,10 +511,12 @@ def train(epoch_total, load_state):
             normal_weight=args.fisheye_normal_weight,
             edge_alpha=args.fisheye_edge_alpha,
             normal_last_iters=args.fisheye_normal_last_iters,
+            rf_chord_weight=args.rf_chord_weight,
         ).cuda()
-        LOG_INFO('Fisheye geometry loss enabled: aniso=%.2f epi=%.2f normal=%.2f (last %d iters) edge=%.2f; grad_accum=%d' %
+        LOG_INFO('Fisheye geometry loss enabled: aniso=%.2f epi=%.2f normal=%.2f (last %d iters) '
+                 'edge=%.2f rf_chord=%.2f; grad_accum=%d' %
                  (args.fisheye_aniso_alpha, args.fisheye_epi_weight, args.fisheye_normal_weight,
-                  args.fisheye_normal_last_iters, args.fisheye_edge_alpha, grad_accum))
+                  args.fisheye_normal_last_iters, args.fisheye_edge_alpha, args.rf_chord_weight, grad_accum))
     if args.use_dav2_geometry:
         LOG_INFO('DA-V2: frozen ViT-B blocks [2,5,8,11], input_mode=%s (chart_size=%d), '
                  'legacy_ent_gate=%s | v2(M1: gev_guide=%s explicit_mask=%s init_disp=%s soft_init=%s '
@@ -712,7 +721,7 @@ def train(epoch_total, load_state):
                         if fisheye_loss is not None:
                             b_loss = fisheye_loss.sequence_loss(
                                 net.module.branch_predictions[branch_name], gt.unsqueeze(1), b_valid.unsqueeze(1),
-                                include_normal=False, include_epi=True,
+                                include_normal=False, include_epi=True, include_rf_chord=False,
                             )
                         else:
                             b_loss = sequence_loss(
